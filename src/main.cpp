@@ -28,6 +28,8 @@
 #include <spdlog/sinks/basic_file_sink.h>
 
 #include "BlueprintBuilder.h"
+#define LOADINGFLOW_BUILD_DLL 1
+#include "LoadingFlowApi.h"
 
 #if defined(LOADINGFLOW_WITH_MENU)
 #	include "SKSEMenuFramework.h"
@@ -47,7 +49,7 @@
 // the packaging script asserts on it, and "How to verify it is working" tells users to
 // check exactly this string.
 #ifndef LOADINGFLOW_BANNER
-#define LOADINGFLOW_BANNER "1.3.5"
+#define LOADINGFLOW_BANNER "1.4.0"
 #endif
 
 namespace logger = SKSE::log;
@@ -2308,8 +2310,101 @@ namespace
             .count();
     }
 
+    // ---- Decoupled Companion Plugin API State ------------------------------------------------
+    std::atomic<bool>          g_pluginReady{ false };
+    // Anchored to the SKSE/main-loop Windows TID rather than InitTESThread (which executes
+    // kDataLoaded on a worker thread on 1.5.97 and previously poisoned IsOnMainThread()).
+    std::atomic<std::uint32_t> g_mainThreadWinId{ 0 };
+    std::atomic<RE::FormID>    g_suppressDoorFormID{ 0 };
+    std::mutex                 g_apiMutex;
+    LoadingFlow_DoorInterceptorFn g_doorInterceptor = nullptr;
+    void*                      g_doorInterceptorUserData = nullptr;
+    struct TransitionListenerEntry
+    {
+        std::uint32_t                 token = 0;
+        LoadingFlow_TransitionEventFn fn = nullptr;
+        void*                         userData = nullptr;
+    };
+    std::vector<TransitionListenerEntry> g_transitionListeners;
+    std::uint32_t                        g_nextListenerToken = 1;
+
+    void CalibrateMainThread(const char* a_source)
+    {
+        const auto tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
+        const auto prev = g_mainThreadWinId.exchange(tid, std::memory_order_acq_rel);
+        if (prev != tid && prev != 0) {
+            logger::info("[API] main thread tid updated via {} ({} -> {})", a_source, prev, tid);
+        }
+    }
+
+    bool IsOnMainThread()
+    {
+        const auto expected = g_mainThreadWinId.load(std::memory_order_acquire);
+        return expected != 0 && static_cast<std::uint32_t>(::GetCurrentThreadId()) == expected;
+    }
+
+    std::uint32_t LookupCellLoadTimeMs(RE::FormID a_cellID)
+    {
+        if (a_cellID == 0) {
+            return 0;
+        }
+        LoadCellTimesOnce();
+        std::lock_guard<std::mutex> lk(g_cellLoadMsMutex);
+        const auto it = g_cellLoadMs.find(a_cellID);
+        return (it != g_cellLoadMs.end()) ? it->second : 0u;
+    }
+
+    std::uint32_t ComputeEffectiveWindowMs(RE::FormID a_destCell, std::uint32_t* a_outHistMs = nullptr)
+    {
+        std::uint32_t histMs = 0;
+        if (a_destCell != 0) {
+            histMs = LookupCellLoadTimeMs(a_destCell);
+        }
+        if (a_outHistMs) {
+            *a_outHistMs = histMs;
+        }
+        if (g_config.transitionWindowPinned || a_destCell == 0 || histMs == 0) {
+            return g_config.transitionWindowMs;
+        }
+        const std::uint32_t est = histMs * 2u + 3000u;
+        return std::clamp(est, 8000u, 60000u);
+    }
+
+    void EmitTransitionEvent(std::uint32_t a_eventType, RE::FormID a_destCellOverride = 0)
+    {
+        if (g_shuttingDown.load(std::memory_order_acquire) || !IsOnMainThread()) {
+            return;
+        }
+        std::vector<TransitionListenerEntry> listeners;
+        {
+            std::lock_guard<std::mutex> lk(g_apiMutex);
+            if (g_transitionListeners.empty()) {
+                return;
+            }
+            listeners = g_transitionListeners;
+        }
+        const std::int64_t started = g_suppressStarted.load();
+        const std::int64_t rawElapsed = (started > 0) ? (NowMs() - started) : 0;
+        LoadingFlowTransitionEvent evt{};
+        evt.structSize = sizeof(LoadingFlowTransitionEvent);
+        evt.eventType = a_eventType;
+        evt.fromCellFormID = g_suppressFromCell.load();
+        evt.destCellFormID = (a_destCellOverride != 0) ? a_destCellOverride : g_suppressDestCell.load();
+        evt.doorFormID = g_suppressDoorFormID.load();
+        evt.elapsedMs = static_cast<std::uint32_t>(rawElapsed > 0 ? rawElapsed : 0);
+        evt.windowMs = g_suppressWindowMs.load();
+        evt.suppressed = g_menuWasSuppressed.load() ? 1u : 0u;
+
+        for (const auto& entry : listeners) {
+            if (entry.fn) {
+                entry.fn(&evt, entry.userData);
+            }
+        }
+    }
+
     // defined below; the global-mode branch of the menu hook needs it before the definition
-    void ArmLoadingMenuSuppression(const char* a_reason, bool a_isAutoCaveDoor, RE::FormID a_destCell = 0);
+    void ArmLoadingMenuSuppression(const char* a_reason, bool a_isAutoCaveDoor,
+        RE::FormID a_destCell = 0, RE::FormID a_doorFormID = 0);
     // ---- Assembly probe (READ-ONLY) ----------------------------------------------------------
     RE::Setting* FindIniSetting(const char* a_name);   // defined in the settings section below
     void         ProbeCheckGfxStability();             // defined below, used by ProbeArm
@@ -5413,6 +5508,9 @@ namespace
 
     void DisarmTransitionStateOnMainThread(const char* a_reason)
     {
+        const bool hadActive = g_suppressArmed.load() || g_suppressWanted.load() ||
+                               g_menuWasSuppressed.load() || presentfreeze::g_holdActive.load();
+        const RE::FormID destCell = g_suppressDestCell.load();
         g_suppressArmed.store(false);
         g_suppressWanted.store(false);
         g_menuWasSuppressed.store(false);
@@ -5420,6 +5518,10 @@ namespace
         voidoverlay::Disarm(a_reason);
         ReleaseSwapBlack();
         EndFreezeFrame();
+        if (hadActive) {
+            EmitTransitionEvent(kLF_Event_Disarmed, destCell);
+        }
+        g_suppressDoorFormID.store(0);
     }
 
     RE::UI_MESSAGE_RESULTS HookedLoadingMenuProcessMessage(RE::IMenu* a_this, RE::UIMessage& a_msg)
@@ -5445,6 +5547,7 @@ namespace
                             g_suppressWindowMs.load(), g_config.suppressTimeoutMs);
                         g_fallbackAt.store(NowMs() + fbDelay);
                         g_deadWindowAt.store(NowMs());
+                        EmitTransitionEvent(kLF_Event_MenuSuppressed, g_suppressDestCell.load());
                     }
                     logger::info("[Tier2] LoadingMenu kShow suppressed by global mode");
                     return RE::UI_MESSAGE_RESULTS::kIgnore;
@@ -5478,6 +5581,7 @@ namespace
                 const auto win = g_suppressWindowMs.load();
                 logger::info("[Tier2] suppression timeout reached in menu hook after {} ms (window {} ms, floor {} ms) -- letting the vanilla menu through",
                     elapsed, win, g_config.suppressTimeoutMs);
+                EmitTransitionEvent(kLF_Event_FallbackTimeout, g_suppressDestCell.load());
                 DisarmTransitionStateOnMainThread("suppression timeout reached in menu hook");
                 return g_origLoadingProcessMessage ? g_origLoadingProcessMessage(a_this, a_msg)
                                                    : RE::UI_MESSAGE_RESULTS::kPassOn;
@@ -5494,6 +5598,7 @@ namespace
                     // v1.3.0: this is the start of the dead window -- the picture on screen now
                     // stops changing until the cut. The push-in is timed from here.
                     g_deadWindowAt.store(NowMs());
+                    EmitTransitionEvent(kLF_Event_MenuSuppressed, g_suppressDestCell.load());
                     // Raise the black NOW, roughly a second before the swap, so that the engine's
                     // scene-attach spin happens behind it instead of in front of it.
                     // v1.2.2: when a swap-time cover is configured, do NOT cover the whole load --
@@ -5689,7 +5794,8 @@ namespace
     // Always runs for a routed (real) transition: the timing is the whole point -- it tells us how
     // much of the perceived wait is actual cell I/O versus UI/fade overhead. Suppression itself is
     // captured here as a separate flag, so both modes are measured identically.
-    void ArmLoadingMenuSuppression(const char* a_reason, bool a_isAutoCaveDoor, RE::FormID a_destCell)
+    void ArmLoadingMenuSuppression(const char* a_reason, bool a_isAutoCaveDoor,
+        RE::FormID a_destCell, RE::FormID a_doorFormID)
     {
         auto* player = RE::PlayerCharacter::GetSingleton();
         auto* fromCell = player ? player->GetParentCell() : nullptr;
@@ -5729,28 +5835,17 @@ namespace
         g_noBlackStartAt.store(NowMs());
         g_suppressFromCell.store(fromCell ? fromCell->GetFormID() : 0);
         g_suppressDestCell.store(a_destCell);
+        g_suppressDoorFormID.store(a_doorFormID);
         g_suppressStarted.store(NowMs());
         // v1.3.4: adaptive window. A heavily modded setup can need ~12 s for a rebuilt interior
         // while a stock setup needs ~1.5 s; one fixed number cannot serve both. If we have measured this
         // very destination cell before, give it 2x plus 3 s of headroom, clamped to 8..60 s.
         // No history -> the configured default, untouched.
-        LoadCellTimesOnce();
-        std::uint32_t windowMs = g_config.transitionWindowMs;
-        if (!g_config.transitionWindowPinned && a_destCell != 0) {
-            std::uint32_t histMs = 0;
-            {
-                std::lock_guard<std::mutex> lk(g_cellLoadMsMutex);
-                const auto it = g_cellLoadMs.find(a_destCell);
-                if (it != g_cellLoadMs.end()) {
-                    histMs = it->second;
-                }
-            }
-            if (histMs > 0) {
-                const std::uint32_t est = histMs * 2u + 3000u;
-                windowMs = std::clamp(est, 8000u, 60000u);
-                logger::info("[Tier2] window adapted: cell 0x{:08X} last load {} ms -> window {} ms",
-                    a_destCell, histMs, windowMs);
-            }
+        std::uint32_t histMs = 0;
+        const std::uint32_t windowMs = ComputeEffectiveWindowMs(a_destCell, &histMs);
+        if (!g_config.transitionWindowPinned && a_destCell != 0 && histMs > 0) {
+            logger::info("[Tier2] window adapted: cell 0x{:08X} last load {} ms -> window {} ms",
+                a_destCell, histMs, windowMs);
         } else if (g_config.transitionWindowPinned) {
             logger::info("[Tier2] window pinned by config: {} ms", windowMs);
         }
@@ -5760,6 +5855,7 @@ namespace
         g_menuWasSuppressed.store(false);
         g_deadWindowAt.store(0);   // v1.3.0: the dead window has not started yet
         g_suppressArmed.store(true);
+        EmitTransitionEvent(kLF_Event_Armed, a_destCell);
 
         logger::info("[Timers] in effect for this transition: postLoad={} ms, queueBudget={} ms, fadeToBlack={} s, preset={}",
             g_config.postLoadUpdateTimeMS, g_config.loadingQueuedPriorityBudgetMs,
@@ -5842,6 +5938,7 @@ namespace
                                     waited, win, c2 ? c2->GetFormID() : 0u,
                                     g_suppressFromCell.load(), g_suppressDestCell.load());
                             }
+                            EmitTransitionEvent(kLF_Event_FallbackTimeout, g_suppressDestCell.load());
                             if (auto* q = RE::UIMessageQueue::GetSingleton()) {
                                 q->AddMessage(RE::BSFixedString(RE::LoadingMenu::MENU_NAME.data()),
                                     RE::UI_MESSAGE_TYPE::kShow, nullptr);
@@ -5869,11 +5966,14 @@ namespace
                             if (needRepost && !HasPendingTransitionCompletedOnMainThread()) {
                                 logger::warn("[Tier2] re-posting LoadingMenu at {} ms window expiry",
                                     g_suppressWindowMs.load());
+                                EmitTransitionEvent(kLF_Event_FallbackTimeout, g_suppressDestCell.load());
                                 if (auto* q = RE::UIMessageQueue::GetSingleton()) {
                                     q->AddMessage(RE::BSFixedString(RE::LoadingMenu::MENU_NAME.data()),
                                         RE::UI_MESSAGE_TYPE::kShow, nullptr);
                                 }
                             }
+                            EmitTransitionEvent(kLF_Event_Disarmed, g_suppressDestCell.load());
+                            g_suppressDoorFormID.store(0);
                         });
                     }
                     if (!g_probeArmed.load()) {
@@ -5960,6 +6060,8 @@ namespace
                             logger::info("[Tier2] real transition finished in {} ms (cell 0x{:08X} -> 0x{:08X}, menu {})",
                                 ms, g_suppressFromCell.load(), cell->GetFormID(),
                                 wasSuppressed ? "suppressed" : "shown");
+                            EmitTransitionEvent(kLF_Event_Cut, cell->GetFormID());
+                            g_suppressDoorFormID.store(0);
                             // v1.4.0: this is the cut -- the new cell is current and the engine's
                             // ~350 ms scene spin starts here. Hand the overlay over to its pulse.
                             // v1.3.0: this call was missing too (same v1.5.0 removal). Without it
@@ -6065,6 +6167,8 @@ namespace
                         }
                         ReleaseSwapBlack();
                         EndFreezeFrame();
+                        EmitTransitionEvent(kLF_Event_Disarmed, g_suppressDestCell.load());
+                        g_suppressDoorFormID.store(0);
                     });
                 }
             }
@@ -6335,6 +6439,142 @@ namespace
         return g_origContActivate ? g_origContActivate(a_this, a_targetRef, a_activatorRef, a_arg3, a_object, a_targetCount) : false;
     }
 
+    struct ResolvedDoorInfo
+    {
+        RE::TESObjectREFR*                       effectiveDoor = nullptr;
+        RE::TESObjectCELL*                       destCell = nullptr;
+        RE::FormID                               activatedDoorID = 0;
+        RE::FormID                               sourceDoorID = 0;
+        RE::FormID                               destCellID = 0;
+        RE::NiPoint3                             telPos{};
+        RE::NiPoint3                             telRot{};
+        bool                                     isClonedPocketDoor = false;
+        bool                                     destIsInterior = false;
+        bool                                     hasTel = false;
+        std::shared_ptr<const BlueprintSnapshot> bpSnap;
+    };
+
+    bool BuildDoorContext(RE::TESObjectREFR* a_doorRef, RE::PlayerCharacter* a_player,
+        ResolvedDoorInfo& a_info, LoadingFlowDoorContext& a_ctx)
+    {
+        if (!a_doorRef) {
+            return false;
+        }
+        auto* base = a_doorRef->GetBaseObject();
+        if (!base || base->GetFormType() != RE::FormType::Door) {
+            return false;
+        }
+
+        a_info = {};
+        a_info.activatedDoorID = a_doorRef->GetFormID();
+        a_info.sourceDoorID = a_info.activatedDoorID;
+        a_info.effectiveDoor = a_doorRef;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_mutex);
+            auto it = g_clonedDoorToOriginalDoor.find(a_info.sourceDoorID);
+            if (it != g_clonedDoorToOriginalDoor.end()) {
+                a_info.sourceDoorID = it->second;
+                a_info.isClonedPocketDoor = true;
+                if (auto* origDoor = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_info.sourceDoorID)) {
+                    a_info.effectiveDoor = origDoor;
+                }
+            }
+        }
+
+        if (auto* xTel = a_info.effectiveDoor->extraList.GetByType<RE::ExtraTeleport>(); xTel && xTel->teleportData) {
+            a_info.telPos = xTel->teleportData->position;
+            a_info.telRot = xTel->teleportData->rotation;
+            auto linkedDoorPtr = xTel->teleportData->linkedDoor.get();
+            if (!linkedDoorPtr) {
+                linkedDoorPtr = RE::TESObjectREFR::LookupByHandle(xTel->teleportData->linkedDoor.native_handle());
+            }
+            if (linkedDoorPtr) {
+                a_info.destCell = linkedDoorPtr->GetParentCell();
+                if (!a_info.destCell) {
+                    a_info.destCell = linkedDoorPtr->GetSaveParentCell();
+                }
+                if (a_info.destCell) {
+                    a_info.destCellID = a_info.destCell->GetFormID();
+                    a_info.destIsInterior = a_info.destCell->IsInteriorCell();
+                    a_info.hasTel = true;
+                }
+            }
+        }
+
+        a_info.bpSnap = GetBlueprintSnapshot();
+        if (!a_info.hasTel && a_info.bpSnap) {
+            const auto dIt = a_info.bpSnap->doors.find(a_info.sourceDoorID);
+            if (dIt != a_info.bpSnap->doors.end()) {
+                a_info.telPos = { dIt->second.telPos[0], dIt->second.telPos[1], dIt->second.telPos[2] };
+                a_info.telRot = { dIt->second.telRot[0], dIt->second.telRot[1], dIt->second.telRot[2] };
+                const auto linkedIt = a_info.bpSnap->doors.find(dIt->second.linkedDoorID);
+                if (linkedIt != a_info.bpSnap->doors.end()) {
+                    a_info.destCellID = linkedIt->second.parentCellID;
+                    a_info.destIsInterior = (linkedIt->second.isParentInterior != 0);
+                    a_info.destCell = RE::TESForm::LookupByID<RE::TESObjectCELL>(a_info.destCellID);
+                    a_info.hasTel = true;
+                }
+            }
+        }
+
+        auto* hostCell = a_player ? a_player->GetParentCell() : nullptr;
+        const RE::FormID hostCellID = hostCell ? hostCell->GetFormID() : 0u;
+        std::uint32_t lastLoadMs = 0;
+        const std::uint32_t predWinMs = ComputeEffectiveWindowMs(a_info.destCellID, &lastLoadMs);
+
+        std::uint32_t flags = kLF_DoorFlag_None;
+        if (IsAutoOrFramelessDoor(a_doorRef)) {
+            flags |= kLF_DoorFlag_IsAutoOrFrameless;
+        }
+        if (a_info.effectiveDoor->IsLocked()) {
+            flags |= kLF_DoorFlag_IsLocked;
+        }
+        if (a_info.destIsInterior) {
+            flags |= kLF_DoorFlag_DestIsInterior;
+        }
+        if (hostCellID != 0 && a_info.destCellID == hostCellID) {
+            flags |= kLF_DoorFlag_SameCell;
+        }
+        if (a_info.destCellID != 0 && g_excludeCells.count(a_info.destCellID) != 0) {
+            flags |= kLF_DoorFlag_ExcludedCell;
+        }
+        if (g_config.suppressMaxMs > 0 && lastLoadMs > g_config.suppressMaxMs) {
+            flags |= kLF_DoorFlag_SlowCellFallback;
+        }
+        if (g_config.usePocketCopies) {
+            flags |= kLF_DoorFlag_UsePocketCopies;
+        }
+        if (!g_config.enabled) {
+            flags |= kLF_DoorFlag_PluginDisabled;
+        }
+        if (g_transitionInProgress.load() || g_suppressArmed.load()) {
+            flags |= kLF_DoorFlag_TransitionBusy;
+        }
+        if (g_config.suppressLoadingMenu || g_config.globalMenuSuppression) {
+            flags |= kLF_DoorFlag_SuppressEnabled;
+        }
+        if (g_config.noBlackTransition) {
+            flags |= kLF_DoorFlag_NoBlackFreeze;
+        }
+
+        a_ctx.structSize = sizeof(LoadingFlowDoorContext);
+        a_ctx.apiVersion = LOADINGFLOW_API_VERSION;
+        a_ctx.sourceDoorFormID = a_info.activatedDoorID;
+        a_ctx.effectiveDoorFormID = a_info.effectiveDoor->GetFormID();
+        a_ctx.fromCellFormID = hostCellID;
+        a_ctx.destCellFormID = a_info.destCellID;
+        a_ctx.policyFlags = flags;
+        a_ctx.lastLoadMs = lastLoadMs;
+        a_ctx.predictedWindowMs = predWinMs;
+        a_ctx.telPos[0] = a_info.telPos.x;
+        a_ctx.telPos[1] = a_info.telPos.y;
+        a_ctx.telPos[2] = a_info.telPos.z;
+        a_ctx.telRot[0] = a_info.telRot.x;
+        a_ctx.telRot[1] = a_info.telRot.y;
+        a_ctx.telRot[2] = a_info.telRot.z;
+        return true;
+    }
+
     // =========================================================================
     //  TESObjectDOOR::Activate Hook (vtable[0x37])
     // =========================================================================
@@ -6367,21 +6607,15 @@ namespace
             return true;
         }
 
-        // Resolve source door (either a real door or a cloned pocket door)
-        RE::FormID         sourceDoorID = a_targetRef->GetFormID();
-        RE::TESObjectREFR* effectiveDoor = a_targetRef;
-        bool               isClonedPocketDoor = false;
-        {
-            std::lock_guard<std::recursive_mutex> lock(g_mutex);
-            auto it = g_clonedDoorToOriginalDoor.find(sourceDoorID);
-            if (it != g_clonedDoorToOriginalDoor.end()) {
-                sourceDoorID = it->second;
-                isClonedPocketDoor = true;
-                if (auto* origDoor = RE::TESForm::LookupByID<RE::TESObjectREFR>(sourceDoorID)) {
-                    effectiveDoor = origDoor;
-                }
-            }
+        ResolvedDoorInfo info{};
+        LoadingFlowDoorContext ctx{};
+        if (!BuildDoorContext(a_targetRef, player, info, ctx)) {
+            return callOriginal();
         }
+
+        const RE::FormID   sourceDoorID = info.sourceDoorID;
+        RE::TESObjectREFR* effectiveDoor = info.effectiveDoor;
+        const bool         isClonedPocketDoor = info.isClonedPocketDoor;
 
         if (g_config.sneakForcesVanillaLoad && player->IsSneaking()) {
             logger::info("[LF] Player is sneaking; bypassing LoadingFlow for door 0x{:08X}", sourceDoorID);
@@ -6394,53 +6628,13 @@ namespace
             return g_origDoorActivate(a_this, effectiveDoor, a_activatorRef, a_arg3, a_object, a_targetCount);
         }
 
-        // Extract teleport destination from live ExtraTeleport OR offline Blueprint door table
-        RE::FormID         destCellID = 0;
-        RE::TESObjectCELL* destCell = nullptr;
-        bool               destIsInterior = false;
-        RE::NiPoint3       telPos{};
-        RE::NiPoint3       telRot{};
-        bool               hasTel = false;
-
-        if (auto* xTel = effectiveDoor->extraList.GetByType<RE::ExtraTeleport>(); xTel && xTel->teleportData) {
-            telPos = xTel->teleportData->position;
-            telRot = xTel->teleportData->rotation;
-            auto linkedDoorPtr = xTel->teleportData->linkedDoor.get();
-            if (!linkedDoorPtr) {
-                linkedDoorPtr = RE::TESObjectREFR::LookupByHandle(xTel->teleportData->linkedDoor.native_handle());
-            }
-            if (linkedDoorPtr) {
-                destCell = linkedDoorPtr->GetParentCell();
-                if (!destCell) {
-                    destCell = linkedDoorPtr->GetSaveParentCell();
-                }
-                if (destCell) {
-                    destCellID = destCell->GetFormID();
-                    destIsInterior = destCell->IsInteriorCell();
-                    hasTel = true;
-                }
-            }
-        }
-
-        // P1-4: take one immutable Blueprint snapshot for the whole transition (no g_bpMutex held
-        // while we call into the engine, and a Force Rebuild can safely swap it mid-transition).
-        const auto bpSnap = GetBlueprintSnapshot();
-
-        // Fallback to offline Blueprint door table when source door or linked door is not resolved in memory
-        if (!hasTel && bpSnap) {
-            const auto dIt = bpSnap->doors.find(sourceDoorID);
-            if (dIt != bpSnap->doors.end()) {
-                telPos = { dIt->second.telPos[0], dIt->second.telPos[1], dIt->second.telPos[2] };
-                telRot = { dIt->second.telRot[0], dIt->second.telRot[1], dIt->second.telRot[2] };
-                const auto linkedIt = bpSnap->doors.find(dIt->second.linkedDoorID);
-                if (linkedIt != bpSnap->doors.end()) {
-                    destCellID = linkedIt->second.parentCellID;
-                    destIsInterior = (linkedIt->second.isParentInterior != 0);
-                    destCell = RE::TESForm::LookupByID<RE::TESObjectCELL>(destCellID);
-                    hasTel = true;
-                }
-            }
-        }
+        const RE::FormID         destCellID = info.destCellID;
+        RE::TESObjectCELL*       destCell = info.destCell;
+        const bool               destIsInterior = info.destIsInterior;
+        const RE::NiPoint3       telPos = info.telPos;
+        const RE::NiPoint3       telRot = info.telRot;
+        const bool               hasTel = info.hasTel;
+        const auto               bpSnap = info.bpSnap;
 
         if (!hasTel || destCellID == 0) {
             return callOriginal();
@@ -6452,10 +6646,56 @@ namespace
             return callOriginal();
         }
 
+        {
+            LoadingFlow_DoorInterceptorFn interceptor = nullptr;
+            void* userData = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(g_apiMutex);
+                interceptor = g_doorInterceptor;
+                userData = g_doorInterceptorUserData;
+            }
+            if (interceptor && interceptor(&ctx, userData)) {
+                return true;
+            }
+        }
+
         // ---------------------------------------------------------------------
         //  Case A: Destination is an EXTERIOR cell (Pocket Interior -> Exterior)
         // ---------------------------------------------------------------------
         if (!destIsInterior) {
+            if (!g_config.usePocketCopies) {
+                if (g_excludeCells.count(destCellID) != 0) {
+                    logger::info("[LF] Destination exterior cell 0x{:08X} is in [ExcludeCells]; real transition, menu left alone", destCellID);
+                    return g_origDoorActivate(a_this, effectiveDoor, a_activatorRef, a_arg3, a_object, a_targetCount);
+                }
+                if (destCellID == playerHostCell->GetFormID()) {
+                    logger::info("[LF] Door 0x{:08X} teleports inside the same exterior cell (0x{:08X}); leaving it vanilla",
+                        sourceDoorID, destCellID);
+                    return g_origDoorActivate(a_this, effectiveDoor, a_activatorRef, a_arg3, a_object, a_targetCount);
+                }
+                if (g_config.suppressMaxMs > 0) {
+                    LoadCellTimesOnce();
+                    std::uint32_t lastMs = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(g_cellLoadMsMutex);
+                        const auto msIt = g_cellLoadMs.find(destCellID);
+                        if (msIt != g_cellLoadMs.end()) {
+                            lastMs = msIt->second;
+                        }
+                    }
+                    if (lastMs > g_config.suppressMaxMs) {
+                        logger::info("[Tier2] exterior cell 0x{:08X} last load measured {} ms (> uSuppressMaxMs {}); showing the vanilla menu",
+                            destCellID, lastMs, g_config.suppressMaxMs);
+                        return g_origDoorActivate(a_this, effectiveDoor, a_activatorRef, a_arg3, a_object, a_targetCount);
+                    }
+                }
+                ArmLoadingMenuSuppression(
+                    "real transition (pocket copies disabled, exterior)",
+                    IsAutoOrFramelessDoor(a_targetRef),
+                    destCellID,
+                    effectiveDoor->GetFormID());
+                return g_origDoorActivate(a_this, effectiveDoor, a_activatorRef, a_arg3, a_object, a_targetCount);
+            }
             if (!isClonedPocketDoor || !g_config.allowPocketToExterior) {
                 g_activeLoadingFlowID.store(0);
                 return g_origDoorActivate(a_this, effectiveDoor, a_activatorRef, a_arg3, a_object, a_targetCount);
@@ -6556,13 +6796,13 @@ namespace
         // own transition, so navmesh, NPCs, AI packages, combat, lighting and quest events are
         // exactly vanilla. LoadingFlow's only job here is to hide or mask the loading menu.
         if (!g_config.usePocketCopies) {
-            ArmLoadingMenuSuppression("real transition (pocket copies disabled)", IsAutoOrFramelessDoor(a_targetRef), destCellID);
+            ArmLoadingMenuSuppression("real transition (pocket copies disabled)", IsAutoOrFramelessDoor(a_targetRef), destCellID, effectiveDoor->GetFormID());
             return g_origDoorActivate(a_this, effectiveDoor, a_activatorRef, a_arg3, a_object, a_targetCount);
         }
 
         const bool isFromInterior = isClonedPocketDoor || playerHostCell->IsInteriorCell();
         if (isFromInterior && !g_config.allowInteriorToInterior) {
-            ArmLoadingMenuSuppression("interior->interior disabled", IsAutoOrFramelessDoor(a_targetRef), destCellID);
+            ArmLoadingMenuSuppression("interior->interior disabled", IsAutoOrFramelessDoor(a_targetRef), destCellID, effectiveDoor->GetFormID());
             return g_origDoorActivate(a_this, effectiveDoor, a_activatorRef, a_arg3, a_object, a_targetCount);
         }
 
@@ -6614,7 +6854,7 @@ namespace
         }
 
         if (!pocketReady) {
-            ArmLoadingMenuSuppression("pocket unavailable (quota / oversized cell)", IsAutoOrFramelessDoor(a_targetRef), destCellID);
+            ArmLoadingMenuSuppression("pocket unavailable (quota / oversized cell)", IsAutoOrFramelessDoor(a_targetRef), destCellID, effectiveDoor->GetFormID());
             return g_origDoorActivate(a_this, effectiveDoor, a_activatorRef, a_arg3, a_object, a_targetCount);
         }
 
@@ -7738,7 +7978,10 @@ namespace
         }
         switch (a_msg->type) {
         case SKSE::MessagingInterface::kDataLoaded:
-            logger::info("kDataLoaded: initializing LoadingFlow hooks & auto-verifying blueprint index");
+            // Do NOT overwrite g_mainThreadWinId here: kDataLoaded runs on InitTESThread on 1.5.97.
+            logger::info("kDataLoaded: initializing LoadingFlow hooks & auto-verifying blueprint index (loaderTid={}, mainTid={})",
+                static_cast<std::uint32_t>(::GetCurrentThreadId()),
+                g_mainThreadWinId.load(std::memory_order_acquire));
             EnsureBlueprintsLoaded(false);
             ResolveExcludedCells();
             LoadCellTimesOnce();
@@ -7784,6 +8027,12 @@ namespace
             ApplyEngineTimerTweaks();
             StartPrewarmThread();
             RegisterMenu();
+            g_pluginReady.store(true, std::memory_order_release);
+            if (auto* task = SKSE::GetTaskInterface()) {
+                task->AddTask([]() { CalibrateMainThread("SKSETaskQueue"); });
+            }
+            logger::info("[API] companion interface ready (v{}, 10 exports, mainTid={})",
+                LOADINGFLOW_API_VERSION, g_mainThreadWinId.load(std::memory_order_acquire));
             break;
         case SKSE::MessagingInterface::kSaveGame:
             // P1-3: never write a save file with the player standing at Z=+26000 inside a replica
@@ -7813,7 +8062,7 @@ namespace
 }
 
 SKSEPluginInfo(
-    .Version = REL::Version{ 1, 3, 5, 0 },
+    .Version = REL::Version{ 1, 4, 0, 0 },
     .Name = "LoadingFlow"sv,
     .Author = "RandyLua"sv,
     .SupportEmail = ""sv,
@@ -7824,6 +8073,7 @@ SKSEPluginInfo(
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
     SKSE::Init(a_skse);
+    CalibrateMainThread("SKSEPluginLoad");
     std::atexit([]() { g_shuttingDown.store(true, std::memory_order_release); });
 
     auto path = logger::log_directory();
@@ -7870,3 +8120,252 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 
     return true;
 }
+
+extern "C" {
+
+LOADINGFLOW_API std::uint32_t LoadingFlow_GetApiVersion()
+{
+    return LOADINGFLOW_API_VERSION;
+}
+
+LOADINGFLOW_API std::uint32_t LoadingFlow_GetStateFlags()
+{
+    std::uint32_t flags = 0u;
+    if (g_pluginReady.load(std::memory_order_acquire)) {
+        flags |= kLF_State_Ready;
+    }
+    if (g_config.enabled) {
+        flags |= kLF_State_PluginEnabled;
+    }
+    if (g_suppressArmed.load(std::memory_order_acquire)) {
+        flags |= kLF_State_SuppressArmed;
+    }
+    if (g_menuWasSuppressed.load(std::memory_order_acquire)) {
+        flags |= kLF_State_MenuSuppressed;
+    }
+    if (presentfreeze::g_holdActive.load(std::memory_order_acquire)) {
+        flags |= kLF_State_HoldActive;
+    }
+    if (presentfreeze::g_suppressPresent.load(std::memory_order_acquire)) {
+        flags |= kLF_State_PresentSuppressed;
+    }
+    if (g_activeLoadingFlowID.load(std::memory_order_acquire) != 0) {
+        flags |= kLF_State_PocketActive;
+    }
+    return flags;
+}
+
+LOADINGFLOW_API std::uint32_t LoadingFlow_GetCellLoadTimeMs(std::uint32_t a_cellFormID)
+{
+    return LookupCellLoadTimeMs(static_cast<RE::FormID>(a_cellFormID));
+}
+
+LOADINGFLOW_API bool LoadingFlow_QueryDoorPolicy(std::uint32_t a_doorFormID, LoadingFlowDoorContext* a_outCtx)
+{
+    if (!a_outCtx || a_outCtx->structSize < sizeof(LoadingFlowDoorContext) || a_doorFormID == 0) {
+        return false;
+    }
+    if (!g_pluginReady.load(std::memory_order_acquire) || !IsOnMainThread()) {
+        static std::atomic<std::uint32_t> s_queryRejectLogs{ 0 };
+        if (s_queryRejectLogs.fetch_add(1, std::memory_order_relaxed) < 5u) {
+            logger::warn("[API] QueryDoorPolicy rejected (ready={}, tid={}, mainTid={})",
+                g_pluginReady.load(std::memory_order_acquire),
+                static_cast<std::uint32_t>(::GetCurrentThreadId()),
+                g_mainThreadWinId.load(std::memory_order_acquire));
+        }
+        return false;
+    }
+    auto* doorRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(static_cast<RE::FormID>(a_doorFormID));
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!doorRef || !player) {
+        return false;
+    }
+    ResolvedDoorInfo info{};
+    LoadingFlowDoorContext ctx{};
+    if (!BuildDoorContext(doorRef, player, info, ctx)) {
+        return false;
+    }
+    *a_outCtx = ctx;
+    return true;
+}
+
+LOADINGFLOW_API bool LoadingFlow_SetDoorInterceptor(LoadingFlow_DoorInterceptorFn a_fn, void* a_userData)
+{
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_apiMutex);
+        g_doorInterceptor = a_fn;
+        g_doorInterceptorUserData = a_fn ? a_userData : nullptr;
+    }
+    logger::info("[API] door activation interceptor {}", a_fn ? "registered" : "cleared");
+    return true;
+}
+
+LOADINGFLOW_API std::uint32_t LoadingFlow_AddTransitionListener(LoadingFlow_TransitionEventFn a_fn, void* a_userData)
+{
+    if (!a_fn || g_shuttingDown.load(std::memory_order_acquire)) {
+        return 0u;
+    }
+    std::uint32_t token = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_apiMutex);
+        token = g_nextListenerToken++;
+        if (token == 0u) {
+            token = g_nextListenerToken++;
+        }
+        g_transitionListeners.push_back(TransitionListenerEntry{ token, a_fn, a_userData });
+    }
+    logger::info("[API] transition listener registered (token={})", token);
+    return token;
+}
+
+LOADINGFLOW_API bool LoadingFlow_RemoveTransitionListener(std::uint32_t a_token)
+{
+    if (a_token == 0u) {
+        return false;
+    }
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_apiMutex);
+        const auto oldSize = g_transitionListeners.size();
+        std::erase_if(g_transitionListeners, [a_token](const TransitionListenerEntry& a_e) {
+            return a_e.token == a_token;
+        });
+        removed = (g_transitionListeners.size() != oldSize);
+    }
+    if (removed) {
+        logger::info("[API] transition listener removed (token={})", a_token);
+    }
+    return removed;
+}
+
+LOADINGFLOW_API bool LoadingFlow_TriggerDoorTransition(std::uint32_t a_doorFormID, std::uint32_t a_flags)
+{
+    if (!g_pluginReady.load(std::memory_order_acquire) || !IsOnMainThread()) {
+        logger::warn("[API] TriggerDoorTransition rejected (ready={}, tid={}, mainTid={})",
+            g_pluginReady.load(std::memory_order_acquire),
+            static_cast<std::uint32_t>(::GetCurrentThreadId()),
+            g_mainThreadWinId.load(std::memory_order_acquire));
+        return false;
+    }
+    if (!g_config.enabled || !g_origDoorActivate || g_transitionInProgress.load() || g_suppressArmed.load()) {
+        logger::warn("[API] TriggerDoorTransition rejected (enabled={}, orig={}, busy={})",
+            g_config.enabled, g_origDoorActivate != nullptr,
+            g_transitionInProgress.load() || g_suppressArmed.load());
+        return false;
+    }
+    if (a_doorFormID == 0) {
+        return false;
+    }
+    auto* doorRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(static_cast<RE::FormID>(a_doorFormID));
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!doorRef || !player) {
+        return false;
+    }
+    ResolvedDoorInfo info{};
+    LoadingFlowDoorContext ctx{};
+    if (!BuildDoorContext(doorRef, player, info, ctx) || !info.effectiveDoor || !info.hasTel || info.destCellID == 0) {
+        return false;
+    }
+    if (info.effectiveDoor->IsLocked()) {
+        logger::warn("[API] TriggerDoorTransition refused for locked door 0x{:08X}", info.sourceDoorID);
+        return false;
+    }
+    auto* baseObj = info.effectiveDoor->GetBaseObject();
+    if (!baseObj) {
+        return false;
+    }
+
+    const bool sameCell = (ctx.policyFlags & kLF_DoorFlag_SameCell) != 0;
+    const bool excluded = (ctx.policyFlags & kLF_DoorFlag_ExcludedCell) != 0 &&
+                          (a_flags & kLF_Transition_IgnoreExcludedCells) == 0;
+    const bool slowFallback = (ctx.policyFlags & kLF_DoorFlag_SlowCellFallback) != 0 &&
+                              (a_flags & kLF_Transition_IgnoreSlowFallback) == 0;
+
+    if (!sameCell && !excluded && !slowFallback) {
+        const bool isAuto = (ctx.policyFlags & kLF_DoorFlag_IsAutoOrFrameless) != 0;
+        ArmLoadingMenuSuppression("companion door trigger", isAuto, info.destCellID, info.effectiveDoor->GetFormID());
+    } else {
+        logger::info("[API] TriggerDoorTransition running vanilla (sameCell={}, excluded={}, slow={}) for door 0x{:08X}",
+            sameCell, excluded, slowFallback, info.effectiveDoor->GetFormID());
+    }
+
+    return g_origDoorActivate(baseObj, info.effectiveDoor, player, 0, nullptr, 1);
+}
+
+LOADINGFLOW_API bool LoadingFlow_ArmExternalTransition(
+    std::uint32_t a_destCellFormID,
+    std::uint32_t a_doorFormID,
+    std::uint32_t a_flags)
+{
+    if (!g_pluginReady.load(std::memory_order_acquire) || !IsOnMainThread()) {
+        logger::warn("[API] ArmExternalTransition rejected (ready={}, tid={}, mainTid={})",
+            g_pluginReady.load(std::memory_order_acquire),
+            static_cast<std::uint32_t>(::GetCurrentThreadId()),
+            g_mainThreadWinId.load(std::memory_order_acquire));
+        return false;
+    }
+    if (!g_config.enabled || g_transitionInProgress.load() || g_suppressArmed.load()) {
+        logger::warn("[API] ArmExternalTransition rejected (enabled={}, busy={})",
+            g_config.enabled, g_transitionInProgress.load() || g_suppressArmed.load());
+        return false;
+    }
+    const auto destID = static_cast<RE::FormID>(a_destCellFormID);
+    if (destID != 0) {
+        if (!RE::TESForm::LookupByID<RE::TESObjectCELL>(destID)) {
+            logger::warn("[API] ArmExternalTransition: unknown cell 0x{:08X}", destID);
+            return false;
+        }
+        if (auto* pl = RE::PlayerCharacter::GetSingleton()) {
+            if (auto* cur = pl->GetParentCell(); cur && cur->GetFormID() == destID) {
+                return false;
+            }
+        }
+        if (g_excludeCells.count(destID) != 0 && (a_flags & kLF_Transition_IgnoreExcludedCells) == 0) {
+            logger::info("[API] ArmExternalTransition skipped: cell 0x{:08X} in [ExcludeCells]", destID);
+            return false;
+        }
+        if (g_config.suppressMaxMs > 0 && (a_flags & kLF_Transition_IgnoreSlowFallback) == 0) {
+            const auto lastMs = LookupCellLoadTimeMs(destID);
+            if (lastMs > g_config.suppressMaxMs) {
+                logger::info("[API] ArmExternalTransition skipped: cell 0x{:08X} slow ({} > {} ms)",
+                    destID, lastMs, g_config.suppressMaxMs);
+                return false;
+            }
+        }
+    }
+
+    bool isAuto = false;
+    if (a_doorFormID != 0) {
+        if (auto* doorRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(static_cast<RE::FormID>(a_doorFormID))) {
+            isAuto = IsAutoOrFramelessDoor(doorRef);
+        }
+    }
+    ArmLoadingMenuSuppression("companion external transition", isAuto, destID, static_cast<RE::FormID>(a_doorFormID));
+    return g_suppressArmed.load(std::memory_order_acquire);
+}
+
+LOADINGFLOW_API bool LoadingFlow_DisarmTransition(const char* a_reason)
+{
+    if (!g_pluginReady.load(std::memory_order_acquire) || !IsOnMainThread()) {
+        static std::atomic<std::uint32_t> s_disarmRejectLogs{ 0 };
+        if (s_disarmRejectLogs.fetch_add(1, std::memory_order_relaxed) < 5u) {
+            logger::warn("[API] DisarmTransition rejected (ready={}, tid={}, mainTid={})",
+                g_pluginReady.load(std::memory_order_acquire),
+                static_cast<std::uint32_t>(::GetCurrentThreadId()),
+                g_mainThreadWinId.load(std::memory_order_acquire));
+        }
+        return false;
+    }
+    const bool active = g_suppressArmed.load() || g_suppressWanted.load() ||
+                        g_menuWasSuppressed.load() || presentfreeze::g_holdActive.load();
+    if (!active) {
+        return false;
+    }
+    DisarmTransitionStateOnMainThread((a_reason && *a_reason) ? a_reason : "companion disarm");
+    return true;
+}
+
+}  // extern "C"

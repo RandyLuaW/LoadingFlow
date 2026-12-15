@@ -5,6 +5,26 @@ The project was called **PocketCell** until v1.0.0; that name is retired.
 
 ---
 
+## [1.4.0] — 2026-12-16
+
+### Added
+
+- **Companion API v1 (`include/LoadingFlowApi.h`, 10 C exports):** exposes thread-safe version/state/cell-load-time queries, main-thread door policy lookup, a single-slot door activation interceptor, main-thread transition lifecycle listeners (`Armed`, `MenuSuppressed`, `Cut`, `FallbackTimeout`, `Disarmed`), and external transition arm/disarm/trigger helpers for standalone companion plugins.
+- **Exterior load-door suppression:** when pocket copies are disabled (`bUsePocketCopies=0`), load doors leading to exterior cells now check `[ExcludeCells]`, same-cell teleports, and `uSuppressMaxMs` slow-cell fallback before arming loading-menu suppression.
+
+### Fixed
+
+- Calibrated main-thread Windows TID tracking on `SKSEPluginLoad` and `SKSETaskQueue` instead of `kDataLoaded` (which runs on a worker thread on SE 1.5.97) so main-thread API calls are not spuriously rejected.
+- Corrected a rejected-call warning log in `LoadingFlow_DisarmTransition` that previously logged `QueryDoorPolicy`.
+- Updated the bundled `LoadingFlow-README.txt` to remove outdated experimental notes and reflect the standalone 1.4.0 host behavior.
+
+### Verification
+
+- Verified in game on SE 1.5.97: `LoadingFlow v1.4.0` loaded cleanly, registered the in-game SKSE Menu Framework menu (verified functional), initialized Companion API v1 (`10` exports, main-thread TID calibrated), and bound dynamically to a standalone companion plugin (`stateFlags=0x3`, door interceptor and transition listener registered) through a real door crossing with no errors.
+- The AE 1.7.x build remains experimental and has not been verified in game.
+
+---
+
 ## [1.3.5] — 2026-11-27
 
 ### Fixed
